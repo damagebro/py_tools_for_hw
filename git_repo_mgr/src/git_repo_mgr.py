@@ -64,6 +64,12 @@ class Request:
     chain: tuple[str, ...]
 
 
+@dataclass(frozen=True)
+class SyncScope:
+    uniform_ref: str | None
+    protected: bool = False
+
+
 @dataclass
 class RepositoryNode:
     key: str
@@ -241,6 +247,18 @@ def resolve_repository(
     if not isinstance(remote, str) or remote not in remotes:
         raise RepoMgrError("E_MANIFEST", f"unknown remote '{remote}' in {path}")
     return f"{remotes[remote]}/{repository.lstrip('/')}"
+
+
+def parse_workspace_sync_ref(data: dict[str, Any], path: Path) -> str | None:
+    workspace = data.get("workspace", {})
+    if not isinstance(workspace, dict):
+        raise RepoMgrError("E_MANIFEST", f"[workspace] must be a table: {path}")
+    if "sync_ref" not in workspace:
+        return None
+    ref = workspace["sync_ref"]
+    if not isinstance(ref, str) or not ref.strip() or ref.strip().startswith("-"):
+        raise RepoMgrError("E_MANIFEST", f"workspace.sync_ref must be a non-empty ref not starting with '-': {path}")
+    return ref.strip()
 
 
 def parse_dependencies(data: dict[str, Any], path: Path) -> tuple[Dependency, ...]:
@@ -473,7 +491,7 @@ class WorkspaceResolver:
         self.node_order: list[str] = []
         self.edges: dict[tuple[str, str], None] = {}
         self.manifests: dict[str, dict[str, Any]] = {}
-        self.expanded: set[tuple[str, bool]] = set()
+        self.expanded: set[tuple[str, SyncScope]] = set()
         self.checkout_names: dict[str, str] = {}
         self.root_key = ""
         self.overrides: dict[str, str] = {}
@@ -483,11 +501,13 @@ class WorkspaceResolver:
     def resolve(self) -> None:
         top_manifest_path = self.top / MANIFEST_NAME
         top_manifest = read_toml(top_manifest_path, MANIFEST_NAME)
+        manifest_ref = parse_workspace_sync_ref(top_manifest, top_manifest_path)
+        scope = SyncScope(self.uniform_ref if self.uniform_ref is not None else manifest_ref)
         self.overrides = parse_checkout_overrides(top_manifest, top_manifest_path)
         # Collect all top-level overrides before walking any indirect dependency.
         for dep in parse_dependencies(top_manifest, top_manifest_path):
             key = normalize_repository(dep.repository)
-            if dep.force_ref and self.uniform_ref is None:
+            if dep.force_ref and scope.uniform_ref is None:
                 if key in self.forced_refs and self.forced_refs[key] != dep.ref:
                     raise RepoMgrError("E_REF_CONFLICT", f"conflicting force_ref declarations: {dep.repository}")
                 self.forced_refs[key] = dep.ref
@@ -522,7 +542,7 @@ class WorkspaceResolver:
         )
         self.nodes[self.root_key] = root_node
         self.node_order.append(self.root_key)
-        self._walk(root_node, top_manifest, (self.root_key,), (root_node.name,))
+        self._walk(root_node, top_manifest, (self.root_key,), (root_node.name,), scope)
 
     def _walk(
         self,
@@ -530,14 +550,16 @@ class WorkspaceResolver:
         manifest: dict[str, Any],
         stack: tuple[str, ...],
         chain: tuple[str, ...],
-        inside_subtree: bool = False,
+        scope: SyncScope,
     ) -> None:
         for dependency in parse_dependencies(manifest, parent.path / MANIFEST_NAME):
             key = normalize_repository(dependency.repository)
-            inside_boundary = inside_subtree or dependency.subtree_ref
             effective_ref = dependency.ref
-            if not inside_boundary:
-                effective_ref = self.uniform_ref or self.forced_refs.get(key, dependency.ref)
+            if not dependency.subtree_ref:
+                if scope.uniform_ref is not None:
+                    effective_ref = scope.uniform_ref
+                elif not scope.protected:
+                    effective_ref = self.forced_refs.get(key, dependency.ref)
             existing = self.nodes.get(key)
             target_name = existing.name if existing is not None else self._checkout_name(key, dependency.repository)
             request_chain = (*chain, target_name)
@@ -571,7 +593,7 @@ class WorkspaceResolver:
                         ),
                     )
                 existing.requests.append(Request(dependency.ref, request_chain))
-                self._expand(parent, existing, stack, request_chain, inside_boundary)
+                self._expand(parent, existing, stack, request_chain, scope, subtree_root=dependency.subtree_ref)
                 continue
 
             checkout = self._checkout_name(key, dependency.repository)
@@ -599,14 +621,14 @@ class WorkspaceResolver:
                 checkout=relative_checkout(self.top, path),
                 path=path,
                 local_path=str(local) if local is not None else "",
-                force_ref=not inside_boundary and key in self.forced_refs,
+                force_ref=not scope.protected and not dependency.subtree_ref and key in self.forced_refs,
                 requests=[Request(dependency.ref, request_chain)],
             )
             self.nodes[key] = node
             self.node_order.append(key)
             self.checkout_names[checkout] = key
             self.manifests[key] = child_manifest
-            self._expand(parent, node, stack, request_chain, inside_boundary)
+            self._expand(parent, node, stack, request_chain, scope, subtree_root=dependency.subtree_ref)
 
     def _expand(
         self,
@@ -614,16 +636,33 @@ class WorkspaceResolver:
         node: RepositoryNode,
         stack: tuple[str, ...],
         chain: tuple[str, ...],
-        inside_subtree: bool,
+        scope: SyncScope,
+        *,
+        subtree_root: bool,
     ) -> None:
+        manifest = self.manifests[node.key]
+        manifest_path = node.path / MANIFEST_NAME
+        if subtree_root:
+            scope = SyncScope(parse_workspace_sync_ref(manifest, manifest_path), protected=True)
+        else:
+            workspace = manifest.get("workspace")
+            if isinstance(workspace, dict) and "sync_ref" in workspace:
+                raise RepoMgrError(
+                    "E_MANIFEST",
+                    "workspace.sync_ref is only allowed at a workspace root or a subtree_ref entry",
+                    (
+                        f"dependency: {' -> '.join(chain)}",
+                        f"manifest: {manifest_path} @ {node.ref}",
+                    ),
+                )
         self.edges[parent.key, node.key] = None
-        if inside_subtree:
+        if scope.protected:
             node.subtree_protected = True
         # A shared checkout can inherit a different ref policy on another path.
-        context = (node.key, inside_subtree)
+        context = (node.key, scope)
         if context not in self.expanded:
             self.expanded.add(context)
-            self._walk(node, self.manifests[node.key], (*stack, node.key), chain, inside_subtree)
+            self._walk(node, manifest, (*stack, node.key), chain, scope)
 
     def _check_link(self, path: Path, target: Path) -> None:
         if path.parent.resolve() != path.parent.absolute():
@@ -862,6 +901,9 @@ def command_template(output_arg: str) -> int:
     content = '''# Declare this repository's direct dependencies only.
 # Uncomment and edit the examples before syncing.
 # With no dependencies, this repository is a leaf node.
+
+# Prefer per-dependency refs. Avoid workspace.sync_ref and subtree_ref
+# unless you understand the full dependency resolution process.
 
 # [remote.company]
 # url = "https://git.example.com/team"
@@ -1683,7 +1725,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     sync_parser.add_argument("--workspace", "-w", dest="workspace_root", help="explicit workspace; otherwise find unique ancestor state or manifest")
     sync_mode = sync_parser.add_mutually_exclusive_group()
     sync_mode.add_argument("--flat", help="restore a generated git_deps_flat.toml snapshot")
-    sync_mode.add_argument("--ref", help="sync dependencies at a common branch or tag outside protected subtrees")
+    sync_mode.add_argument("--ref", help="sync dependencies at a common branch or tag; overrides only the root workspace.sync_ref")
     sync_parser.add_argument("--shallow", action="store_true", help="use depth-1 clone for new checkouts")
 
     status_parser = subparsers.add_parser("status", help="show resolved checkout status")

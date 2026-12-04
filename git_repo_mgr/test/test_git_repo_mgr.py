@@ -101,6 +101,71 @@ class GitRepoMgrTest(unittest.TestCase):
             f"ref = {json.dumps(ref)}\n"
         )
 
+    def test_workspace_sync_ref_validation(self) -> None:
+        path = Path("git_deps.toml")
+        self.assertIsNone(mgr.parse_workspace_sync_ref({}, path))
+        self.assertIsNone(mgr.parse_workspace_sync_ref({"workspace": {}}, path))
+        self.assertEqual(mgr.parse_workspace_sync_ref({"workspace": {"sync_ref": " soc_dev "}}, path), "soc_dev")
+        for workspace in ([], "main", {"sync_ref": True}, {"sync_ref": 1}, {"sync_ref": []},
+                          {"sync_ref": ""}, {"sync_ref": "  "}, {"sync_ref": " -main"}):
+            with self.subTest(workspace=workspace):
+                with self.assertRaises(mgr.RepoMgrError) as error:
+                    mgr.parse_workspace_sync_ref({"workspace": workspace}, path)
+                self.assertEqual(error.exception.code, "E_MANIFEST")
+
+    def test_workspace_sync_ref_selects_tree_and_cli_overrides(self) -> None:
+        old = self.create_repo("old")
+        leaf = self.create_repo("leaf")
+        self.git(["branch", "soc_dev"], leaf)
+        mid = self.create_repo("mid", self.dependency(old))
+        self.git(["switch", "-c", "soc_dev"], mid)
+        (mid / mgr.MANIFEST_NAME).write_text(self.dependency(leaf), encoding="utf-8")
+        self.git(["commit", "-am", "integration dependency"], mid)
+        dev_commit = self.git(["rev-parse", "HEAD"], mid)
+        self.git(["switch", "main"], mid)
+        top = self.prepare_top(
+            '[workspace]\nsync_ref = " soc_dev "\n' + self.dependency(mid) + "force_ref = true\n",
+        )
+        root_commit = self.git(["rev-parse", "HEAD"], top)
+        workspace = ["-w", str(top)]
+        code, _, err = self.invoke(["sync", *workspace])
+        self.assertEqual(code, 0, err)
+        state = mgr.load_resolved(top)
+        self.assertEqual({item["name"]: item["ref"] for item in state["repositories"]},
+                         {"mid": "soc_dev", "leaf": "soc_dev"})
+        self.assertEqual(self.git(["rev-parse", "HEAD"], top / "import/mid"), dev_commit)
+        self.assertFalse((top / "import/old").exists())
+        code, _, err = self.invoke(["sync", "--ref", "main", *workspace])
+        self.assertEqual(code, 0, err)
+        self.assertEqual({item["name"]: item["ref"] for item in mgr.load_resolved(top)["repositories"]},
+                         {"mid": "main", "old": "main"})
+        self.assertEqual(self.git(["rev-parse", "HEAD"], top), root_commit)
+        flat = top / ".git_repo" / "snapshot.toml"
+        code, _, err = self.invoke(["export-flat", "-o", str(flat), *workspace])
+        self.assertEqual(code, 0, err)
+        with patch.object(mgr.WorkspaceResolver, "resolve", side_effect=AssertionError("flat must not resolve Tree")):
+            code, _, err = self.invoke(["sync", "--flat", str(flat), *workspace])
+        self.assertEqual(code, 0, err)
+        self.assertEqual({item["ref"] for item in mgr.load_resolved(top)["repositories"]}, {"main"})
+
+    def test_sync_ref_rejects_ordinary_dependency_even_if_ref_matches(self) -> None:
+        leaf = self.create_repo("leaf", '[workspace]\nsync_ref = "main"\n')
+        mid = self.create_repo("mid", self.dependency(leaf))
+        top = self.prepare_top("")
+        for boundary in (False, True):
+            with self.subTest(subtree=boundary):
+                (top / mgr.MANIFEST_NAME).write_text(
+                    '[workspace]\nsync_ref = "main"\n' + self.dependency(mid)
+                    + ("subtree_ref = true\n" if boundary else ""), encoding="utf-8",
+                )
+                code, _, err = self.invoke(["sync", "-w", str(top)])
+                self.assertEqual(code, 1)
+                self.assertIn("E_MANIFEST", err)
+                self.assertIn("workspace.sync_ref is only allowed", err)
+                self.assertIn("top -> mid -> leaf", err)
+                self.assertIn("git_deps.toml @ main", err)
+                self.assertFalse((top / ".git_repo/resolved.toml").exists())
+
     def test_tag_branch_only_targets_synced_branch_checkouts(self) -> None:
         common = self.create_repo("common_ip")
         self.git(["tag", "-a", "stable", "-m", "stable"], common)
@@ -133,12 +198,16 @@ class GitRepoMgrTest(unittest.TestCase):
     def test_uniform_sync_and_nested_subtree_protection(self) -> None:
         old = self.create_repo("old")
         shared = self.create_repo("shared")
-        vendor = self.create_repo("vendor", self.dependency(shared))
+        self.git(["branch", "vendor-dev"], shared)
+        vendor = self.create_repo("vendor", '[workspace]\nsync_ref = "vendor-dev"\n' + self.dependency(shared))
+        dut_ip = self.create_repo("dut_ip")
+        self.git(["branch", "dut-dev"], dut_ip)
         dut = self.create_repo("dut", self.dependency(old))
         tb = self.create_repo("tb", self.dependency(old))
         self.git(["tag", "vendor-v2"], vendor)
         (dut / mgr.MANIFEST_NAME).write_text(
-            self.dependency(vendor, "vendor-v2") + "subtree_ref = true\n", encoding="utf-8",
+            '[workspace]\nsync_ref = "dut-dev"\n' + self.dependency(dut_ip)
+            + self.dependency(vendor, "vendor-v2") + "subtree_ref = true\n", encoding="utf-8",
         )
         self.git(["commit", "-am", "DUT release manifest"], dut)
         self.git(["tag", "dut-v1"], dut)
@@ -149,7 +218,7 @@ class GitRepoMgrTest(unittest.TestCase):
         self.git(["commit", "-am", "TB development manifest"], tb)
         self.git(["switch", "main"], tb)
         top = self.prepare_top(
-            self.dependency(tb) + "force_ref = true\n"
+            '[workspace]\nsync_ref = "tb-dev"\n' + self.dependency(tb) + "force_ref = true\n"
             + self.dependency(dut, "dut-v1") + "subtree_ref = true\n",
         )
         root_commit = self.git(["rev-parse", "HEAD"], top)
@@ -160,21 +229,24 @@ class GitRepoMgrTest(unittest.TestCase):
         self.assertFalse((top / "import" / "tb").exists())
         code, _, err = self.invoke(["sync", "--ref", "tb-dev", *workspace])
         self.assertEqual(code, 0, err)
+        code, _, err = self.invoke(["sync", *workspace])
+        self.assertEqual(code, 0, err)
         state = mgr.load_resolved(top)
         self.assertEqual(self.git(["rev-parse", "HEAD"], top), root_commit)
         self.assertEqual(
             {item["name"]: item["ref"] for item in state["repositories"]},
-            {"tb": "tb-dev", "dut": "dut-v1", "vendor": "vendor-v2", "shared": "main"},
+            {"tb": "tb-dev", "dut": "dut-v1", "dut_ip": "dut-dev",
+             "vendor": "vendor-v2", "shared": "vendor-dev"},
         )
         self.assertEqual(
             {item["name"] for item in state["repositories"] if item.get("subtree_protected")},
-            {"dut", "vendor", "shared"},
+            {"dut", "dut_ip", "vendor", "shared"},
         )
         for command in (["switch", "main"], ["tag", "test"], ["forall", "-c", "git status"]):
             code, out, err = self.invoke([*command, *workspace, "--dry-run"])
             self.assertEqual(code, 0, err)
             self.assertIn("[plan] tb", out)
-            for protected in ("dut", "vendor", "shared"):
+            for protected in ("dut", "dut_ip", "vendor", "shared"):
                 self.assertNotIn(f"[plan] {protected}", out)
         code, _, err = self.invoke(["forall", "-c", "git status", "shared", *workspace])
         self.assertNotEqual(code, 0)
@@ -185,7 +257,7 @@ class GitRepoMgrTest(unittest.TestCase):
         self.assertNotIn("subtree_protected", flat.read_text(encoding="utf-8"))
         code, _, err = self.invoke(["sync", "--flat", str(flat), *workspace])
         self.assertEqual(code, 0, err)
-        self.assertEqual(len(mgr.state_entries(top, mgr.load_resolved(top))), 5)
+        self.assertEqual(len(mgr.state_entries(top, mgr.load_resolved(top))), 6)
 
     def test_shared_checkout_revisits_descendants_under_subtree_policy(self) -> None:
         leaf = self.create_repo("leaf")
@@ -201,6 +273,23 @@ class GitRepoMgrTest(unittest.TestCase):
         self.assertIn("E_REF_CONFLICT", err)
         self.assertIn("effective: main", err)
         self.assertIn("effective: v1", err)
+
+    def test_shared_checkout_revisits_descendants_between_protected_scopes(self) -> None:
+        leaf = self.create_repo("leaf")
+        self.git(["branch", "dev"], leaf)
+        shared = self.create_repo("shared", self.dependency(leaf))
+        self.git(["branch", "dev"], shared)
+        dut = self.create_repo("dut", '[workspace]\nsync_ref = "dev"\n' + self.dependency(shared))
+        tb = self.create_repo("tb", self.dependency(shared, "dev"))
+        top = self.prepare_top(
+            self.dependency(dut) + "subtree_ref = true\n"
+            + self.dependency(tb) + "subtree_ref = true\n",
+        )
+        code, _, err = self.invoke(["sync", "-w", str(top)])
+        self.assertEqual(code, 1)
+        self.assertIn("E_REF_CONFLICT", err)
+        self.assertIn("top -> dut -> shared -> leaf  ref: main (effective: dev)", err)
+        self.assertIn("top -> tb -> shared -> leaf  ref: main (effective: main)", err)
 
     def test_force_ref_selects_forced_dependency_tree(self) -> None:
         old = self.create_repo("old")
@@ -433,6 +522,10 @@ class GitRepoMgrTest(unittest.TestCase):
             output = self.work / "git_deps.toml"
             original = output.read_bytes()
             self.assertEqual(mgr.parse_dependencies(tomllib.loads(original.decode()), output), ())
+            self.assertIsNone(mgr.parse_workspace_sync_ref(tomllib.loads(original.decode()), output))
+            self.assertNotIn(b"[workspace]", original)
+            self.assertNotIn(b"sync_ref =", original)
+            self.assertNotIn(b"subtree_ref =", original)
             code, _, stderr = self.invoke(["template", "-o", str(output)])
             self.assertEqual(code, 1)
             self.assertIn("E_OUTPUT_EXISTS", stderr)

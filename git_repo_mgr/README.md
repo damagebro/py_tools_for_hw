@@ -58,11 +58,42 @@ python -B /abs/path/to/git_repo_mgr/src/git_repo_mgr.py
 | 2    | Flat 快照      | `sync --flat <快照文件>`      | 按快照中的 commit 恢复固定版本，适合问题复现。                                                      |
 | 3    | 统一版本同步   | `sync --ref <tag-or-branch>`  | 发版时统一打 tag，回归时按同一个发布 tag 同步依赖。                                                 |
 | 4    | 多仓库批量管理 | `switch`、`tag`、`forall`     | 对已有 checkout 批量切换分支、打 tag 或执行命令。                                                   |
-| 5    | 子树隔离       | `subtree_ref = true` + `sync` | 按 DUT 自己的清单同步子依赖，适合 TB 和 DUT 独立发版, **dut仓库建议不使用, tb/dut区分时偶尔使用**。 |
+| 5    | 子树隔离       | `subtree_ref = true` + `sync`  | 按 DUT 自己的清单同步子依赖，适合 TB 和 DUT 独立发版。                                             |
+
+日常使用按各依赖声明的 `ref` 执行 `sync`。**一般不推荐使用 `[workspace].sync_ref` 和 `subtree_ref`**，只有熟悉整个依赖解析流程，且确实需要长期统一版本或隔离子树时，再启用相应配置。临时统一版本可直接用 `sync --ref`。
 
 ### 统一发布版本与回归
 
 发版时用 `tag v1.0.0` 为参与发版的仓库打上同名 tag。回归时，在对应发布版本的根仓库中执行 `sync --ref v1.0.0`，递归读取各依赖仓库在该 tag 下的清单。联调时也可指定同名分支，如 `sync --ref soc_dev`。CLI 指定的 ref 优先于普通依赖声明和 `force_ref`，根仓库继续使用当前清单。任一依赖缺少指定版本时，同步报错。
+
+### 清单中的统一同步版本
+
+确实需要长期统一版本时，可以在 workspace 根目录的 `git_deps.toml` 中固定配置，之后直接执行 `sync`：
+
+```toml
+[workspace]
+sync_ref = "soc_dev"
+
+[[dependency]]
+repository = "https://example.com/team/cpu.git"
+ref = "main"
+
+[[dependency]]
+repository = "https://example.com/team/npu.git"
+ref = "main"
+```
+
+```bash
+<git_repo_mgr> sync                   # 递归使用 soc_dev
+<git_repo_mgr> sync --ref v1.0.0      # 本次临时覆盖为 v1.0.0，不修改清单
+```
+
+- `[workspace].sync_ref` 只能写在 workspace 根清单或 `subtree_ref = true` 的子树入口清单。普通依赖填写时，即使值相同也会报错，并显示依赖路径和清单 ref。
+- 在非保护子树内，优先级为 CLI `--ref`、顶层 `workspace.sync_ref`、顶层 `force_ref`、依赖自身的 `ref`。
+- 统一版本会覆盖同一作用域内普通依赖的 ref，并递归读取选中版本的清单。各 `[[dependency]].ref` 仍需填写，供没有统一版本时使用，也用于选择显式隔离的子树入口版本。
+- `sync_ref` 必须是非空字符串，不能以 `-` 开头；指定版本不存在时同步报错，不回退其他版本。
+- 根仓库继续使用当前清单，不自动切换自身；`subtree_ref` 入口开启独立的版本作用域。
+- `sync --flat` 忽略该配置，始终按快照 commit 恢复；`switch`、`tag`、`forall` 的批量操作规则不变。
 
 ### TB 与 DUT 独立发版
 
@@ -75,8 +106,15 @@ ref = "v1.0.0"
 subtree_ref = true
 ```
 
-- `ref = "v1.0.0"` 只选择 `dut_top` 的版本。其子仓库按该版本的 `git_deps.toml` 各自声明的 branch、tag 或 commit 递归同步。
-- 外层的 `sync --ref` 和 `force_ref` 在子树边界处停止。子树可以嵌套，每个入口使用该条目自己的 ref。
+`ref = "v1.0.0"` 只选择 `dut_top` 的版本。若想让 DUT 内部统一版本，可在 `dut_top` 的 `v1.0.0` 清单中填写：
+
+```toml
+[workspace]
+sync_ref = "dut_r1"
+```
+
+- 子树入口只作为版本策略根，所有 checkout 仍平铺在外层 `import/`。入口清单的 `sync_ref` 仅覆盖子树内的普通依赖；不填就按各依赖自己的 ref 同步。
+- 外层的 `sync --ref`、`workspace.sync_ref` 和 `force_ref` 在子树边界处停止。子树可以嵌套，每个入口由父清单中该条目的 ref 选定，再独立读取自己的 `sync_ref`，不继承父级配置。
 - TB workspace 的 `switch`、`tag`、`forall` 跳过受保护子树。显式把受保护仓库传给 `forall` 时会报错。DUT 团队可在独立的 DUT workspace 中操作自己的仓库。
 - `graph --format tree` 和 `status` 显示受保护的仓库及其生效 ref。
 - TB 与 DUT 共享同一仓库时，有效 ref 不同则报冲突。有效 ref 相同且任一引用来自受保护子树时，该 checkout 也跳过批量操作。
@@ -94,7 +132,7 @@ python -B src/git_repo_mgr.py template
 python -B src/git_repo_mgr.py template -o /project/workspace_root/git_deps.toml
 ```
 
-模板包含注释形式的 remote/dependency 示例，修改地址并取消注释后生效；未修改时是合法的无依赖清单。`-o` 允许将模板另存为任意文件名，但 `sync` 仍固定读取各仓库根目录的 `git_deps.toml`，并不支持自定义递归清单名称。统一名称使上层只需知道仓库地址和 ref，无需再配置每个子仓库的清单路径；`git_deps_flat.toml` 是另一个独立的版本快照入口，由 `sync --flat <file>` 显式指定。
+模板只提供注释形式的 remote/dependency 示例，不预填 `[workspace]` 或 `subtree_ref`。修改url地址并取消注释后生效；未修改时是合法的无依赖清单。`-o` 允许将模板另存为任意文件名，但 `sync` 仍固定读取各仓库根目录的 `git_deps.toml`，并不支持自定义递归清单名称。统一名称使上层只需知道仓库地址和 ref，无需再配置每个子仓库的清单路径；`git_deps_flat.toml` 是另一个独立的版本快照入口，由 `sync --flat <file>` 显式指定。
 
 每个 node 仓库根目录只维护自己的直接依赖：
 
