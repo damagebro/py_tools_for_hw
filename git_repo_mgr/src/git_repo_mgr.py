@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+from collections import Counter
 from urllib.parse import unquote, urlsplit
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -39,6 +40,7 @@ GRAPH_NAME = "graph.json"
 TREE_NAME = "tree.txt"
 SCHEMA_VERSION = 1
 CHECKOUT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+COMMIT_ID_RE = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})")
 
 
 class RepoMgrError(Exception):
@@ -405,6 +407,33 @@ def resolve_ref(path: Path, ref: str) -> str:
     )
 
 
+def matching_remote_refs(path: Path, repository: str, branch: str, tag: str) -> set[str]:
+    output = git_output(["ls-remote", "--refs", "--", repository, branch, tag], path)
+    return {line.partition("\t")[2] for line in output.splitlines()} & {branch, tag}
+
+
+def resolve_flat_ref(path: Path, ref: str) -> str:
+    if COMMIT_ID_RE.fullmatch(ref):
+        commit = resolve_ref(path, ref)
+        if commit.lower() != ref.lower():
+            raise RepoMgrError("E_FLAT", f"commit mismatch while syncing {path}: {ref} resolved to {commit}")
+        return commit
+    if ref.startswith(("refs/heads/", "refs/tags/")):
+        if not git_success(["check-ref-format", ref], path):
+            raise RepoMgrError("E_REF_NOT_FOUND", f"invalid Flat ref '{ref}' in {path}")
+        return resolve_ref(path, ref)
+    branch, tag = f"refs/heads/{ref}", f"refs/tags/{ref}"
+    matches = matching_remote_refs(path, "origin", branch, tag)
+    if len(matches) > 1:
+        raise RepoMgrError(
+            "E_REF_KIND", f"ref '{ref}' matches a branch and a tag in {path}",
+            (f"use '{branch}' or '{tag}' in the Flat manifest",),
+        )
+    if not matches:
+        raise RepoMgrError("E_REF_NOT_FOUND", f"cannot resolve ref '{ref}' in {path}")
+    return resolve_ref(path, next(iter(matches)))
+
+
 def remote_manifest(repository: str, ref: str) -> tuple[str, dict[str, Any]]:
     # A temporary bare repository keeps all fetches away from the local debug checkout.
     with tempfile.TemporaryDirectory(prefix="git_repo_manifest_") as directory:
@@ -428,7 +457,8 @@ def reject_linked_operations(top: Path, state: dict[str, Any]) -> None:
             raise RepoMgrError("E_LOCAL_LINK", f"operation requires managed checkouts, not local links: {path}")
 
 
-def materialize_repository(path: Path, repository: str, ref: str, shallow: bool) -> str:
+def materialize_repository(path: Path, repository: str, ref: str, shallow: bool, *, flat: bool = False) -> str:
+    resolve = resolve_flat_ref if flat else resolve_ref
     if path.resolve() != path.absolute():
         raise RepoMgrError("E_LOCAL_LINK", f"refusing to update linked checkout: {path}")
     if path.exists():
@@ -461,11 +491,11 @@ def materialize_repository(path: Path, repository: str, ref: str, shallow: bool)
                     f"failed to clone repository: {repository}",
                     (detail,) if detail else (),
                 )
-            commit = checkout_commit(staging, resolve_ref(staging, ref))
+            commit = checkout_commit(staging, resolve(staging, ref))
             staging.rename(path)
             return commit
 
-    commit = resolve_ref(path, ref)
+    commit = resolve(path, ref)
     return checkout_commit(path, commit)
 
 
@@ -784,9 +814,8 @@ class WorkspaceResolver:
         }
 
 
-def state_to_toml(state: dict[str, Any], *, tree_state: bool = False) -> str:
-    workspace = state["workspace"]
-    lines = [
+def workspace_toml_lines(workspace: dict[str, Any]) -> list[str]:
+    return [
         "[workspace]",
         f"schema_version = {workspace['schema_version']}",
         f"top_name = {toml_string(workspace['top_name'])}",
@@ -794,6 +823,10 @@ def state_to_toml(state: dict[str, Any], *, tree_state: bool = False) -> str:
         f"top_commit = {toml_string(workspace['top_commit'])}",
         f"top_is_git = {str(workspace.get('top_is_git', bool(workspace['top_repository']))).lower()}",
     ]
+
+
+def state_to_toml(state: dict[str, Any], *, tree_state: bool = False) -> str:
+    lines = workspace_toml_lines(state["workspace"])
     if tree_state:
         lines.append('sync_mode = "tree"')
     lines.append("")
@@ -813,6 +846,60 @@ def state_to_toml(state: dict[str, Any], *, tree_state: bool = False) -> str:
         )
         if tree_state and repository.get("subtree_protected"):
             lines.append("subtree_protected = true")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def flat_commit_metadata(top: Path, item: dict[str, Any]) -> list[str]:
+    path = top / item["checkout"]
+    commit_log, author, committed_at = git_output(
+        ["show", "-s", "--no-notes", "--no-show-signature", "--format=%s%x00%an%x00%cI", item["commit"], "--"],
+        path,
+    ).split("\0")
+    lines = [
+        f"metadata.resolved_from  = {toml_string(item['ref'])}",
+        f"metadata.original_refs  = {json.dumps(item.get('requested_refs', []), ensure_ascii=False)}",
+        f"metadata.checkout       = {toml_string(item['checkout'])}",
+        f"metadata.commit_log     = {toml_string(commit_log)}",
+        f"metadata.author         = {toml_string(author)}",
+        f"metadata.committed_at   = {toml_string(committed_at)}",
+    ]
+    if item.get("force_ref"):
+        lines.append("metadata.force_ref      = true")
+    return lines
+
+
+def flat_to_toml(top: Path, state: dict[str, Any], *, verbose: bool = False) -> str:
+    repositories = state["repositories"]
+    parts = [item["repository"].rpartition("/") for item in repositories]
+    prefixes = Counter(
+        prefix for prefix, sep, name in parts
+        if sep and name and not prefix.endswith(("/", ":")) and is_full_repository(prefix)
+    )
+    common_prefixes = (prefix for prefix in sorted(prefixes) if prefixes[prefix] > 1)
+    remotes = {prefix: f"r{index}" for index, prefix in enumerate(common_prefixes, 1)}
+
+    lines = [*workspace_toml_lines(state["workspace"]), ""]
+    for prefix, remote in remotes.items():
+        lines.extend((f"[remote.{remote}]", f"url = {toml_string(prefix)}", ""))
+    for item, (prefix, _, relative) in zip(repositories, parts):
+        remote = remotes.get(prefix) if relative else None
+        repository = relative if remote is not None else item["repository"]
+        lines.extend((
+            "[[repository]]",
+            f"repository = {toml_string(repository)}",
+            f"ref        = {toml_string(item['commit'])}",
+        ))
+        if remote is not None and len(remotes) > 1:
+            lines.append(f"remote     = {toml_string(remote)}")
+        try:
+            default_name = repository_basename(item["repository"])
+        except RepoMgrError:
+            default_name = None
+        if item["name"] != default_name:
+            lines.append(f"name       = {toml_string(item['name'])}")
+        if verbose:
+            lines.extend(flat_commit_metadata(top, item))
         lines.append("")
     return "\n".join(lines)
 
@@ -946,7 +1033,7 @@ def command_sync(workspace_root_arg: str, shallow: bool, ref: str | None = None)
     return 0
 
 
-def command_export_flat(workspace_root_arg: str, output_arg: str) -> int:
+def command_export_flat(workspace_root_arg: str, output_arg: str, verbose: bool = False) -> int:
     top = workspace_directory(Path(workspace_root_arg).resolve())
     state = load_resolved(top)
     reject_linked_operations(top, state)
@@ -954,7 +1041,7 @@ def command_export_flat(workspace_root_arg: str, output_arg: str) -> int:
     if not output.is_absolute():
         output = top / output
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(state_to_toml(state), encoding="utf-8")
+    output.write_text(flat_to_toml(top, state, verbose=verbose), encoding="utf-8")
     print(f"generated flat snapshot: {output}")
     return 0
 
@@ -1156,16 +1243,15 @@ def command_switch(workspace_root_arg: str, ref: str, dry_run: bool) -> int:
 
 def release_ref_kind(top: Path, item: dict[str, Any]) -> str:
     ref = item["ref"]
-    if re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", ref) and ref.lower() == item["commit"]:
+    if COMMIT_ID_RE.fullmatch(ref) and ref.lower() == item["commit"]:
         return "commit"
     if ref.startswith("refs/tags/"):
         return "tag"
     if ref.startswith("refs/heads/"):
         return "branch"
     branch, tag = f"refs/heads/{ref}", f"refs/tags/{ref}"
-    remote = git_output(["ls-remote", "--refs", "--", item["repository"], branch, tag], top)
-    matches = {line.split("\t", 1)[1] for line in remote.splitlines() if "\t" in line}
-    if matches & {branch, tag} == {branch, tag}:
+    matches = matching_remote_refs(top, item["repository"], branch, tag)
+    if len(matches) > 1:
         raise RepoMgrError("E_REF_KIND", f"{item['name']}: ref '{ref}' matches a branch and a tag",
                            ("use refs/heads/ or refs/tags/ in the manifest and run sync again",))
     if branch in matches:
@@ -1235,20 +1321,11 @@ def command_sync_flat(workspace_root_arg: str, flat_arg: str, shallow: bool) -> 
             raise RepoMgrError("E_DIRTY", f"refusing to update dirty top checkout: {top}")
         checkout_commit(top, str(workspace["top_commit"]))
     for item in state["repositories"]:
-        name = validate_checkout_name(item["name"])
-        checkout = Path(item["checkout"])
-        expected = Path("import") / name
-        if checkout != expected:
-            raise RepoMgrError(
-                "E_FLAT",
-                f"flat snapshot checkout must be {expected.as_posix()}: {checkout}",
-            )
-        commit = materialize_repository(top / checkout, item["repository"], item["commit"], shallow)
-        if commit != item["commit"]:
-            raise RepoMgrError("E_FLAT", f"commit mismatch while restoring {name}")
+        target = item.get("commit", item["ref"])
+        item["commit"] = materialize_repository(top / item["checkout"], item["repository"], target, shallow, flat=True)
     state_dir(top).mkdir(parents=True, exist_ok=True)
     (state_dir(top) / RESOLVED_NAME).write_text(state_to_toml(state), encoding="utf-8")
-    print(f"restored flat snapshot: {flat_path}")
+    print(f"synced flat manifest: {flat_path}")
     return 0
 
 
@@ -1691,21 +1768,40 @@ def read_flat_snapshot(path: Path) -> dict[str, Any]:
     required_workspace = ("top_name", "top_repository", "top_commit")
     if any(not isinstance(workspace.get(key), str) for key in required_workspace):
         raise RepoMgrError("E_FLAT", f"invalid workspace section: {path}")
+    remotes = remote_urls(data, path)
+    entries = []
     seen_repositories: set[str] = set()
     seen_names: set[str] = set()
     for item in repositories:
         if not isinstance(item, dict):
             raise RepoMgrError("E_FLAT", f"invalid repository entry: {path}")
-        required = ("name", "repository", "ref", "commit", "checkout")
-        if any(not isinstance(item.get(key), str) for key in required):
-            raise RepoMgrError("E_FLAT", f"invalid repository entry: {path}")
-        name = validate_checkout_name(item["name"])
-        repository_key = normalize_repository(item["repository"])
-        if repository_key in seen_repositories or name in seen_names:
-            raise RepoMgrError("E_FLAT", f"duplicate repository or checkout name: {path}")
+        repository = resolve_repository(item, remotes, path)
+        name = validate_checkout_name(item["name"]) if "name" in item else repository_basename(repository)
+        checkout = f"import/{name}"
+        if "checkout" in item and (
+            not isinstance(item["checkout"], str) or Path(item["checkout"]) != Path(checkout)
+        ):
+            raise RepoMgrError("E_FLAT", f"flat snapshot checkout must be {checkout}: {item['checkout']}")
+        ref = item.get("ref")
+        if not isinstance(ref, str) or not ref.strip() or ref.strip().startswith("-"):
+            raise RepoMgrError("E_FLAT", f"{name}: ref must be a non-empty string not starting with '-': {path}")
+        entry = {"name": name, "repository": repository, "ref": ref.strip(), "checkout": checkout}
+        if "commit" in item:
+            commit = item["commit"]
+            if not isinstance(commit, str) or not COMMIT_ID_RE.fullmatch(commit):
+                raise RepoMgrError("E_FLAT", f"{name}: legacy commit must be a full commit ID: {path}")
+            entry["commit"] = commit
+        for field in ("local_path", "force_ref", "requested_refs"):
+            if field in item:
+                entry[field] = item[field]
+        repository_key = normalize_repository(repository)
+        name_key = os.path.normcase(name)
+        if repository_key in seen_repositories or name_key in seen_names:
+            raise RepoMgrError("E_FLAT", f"duplicate repository or checkout name: {name}: {path}")
         seen_repositories.add(repository_key)
-        seen_names.add(name)
-    return {"workspace": workspace, "repositories": repositories}
+        seen_names.add(name_key)
+        entries.append(entry)
+    return {"workspace": {"schema_version": SCHEMA_VERSION, **workspace}, "repositories": entries}
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -1724,7 +1820,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     sync_parser = subparsers.add_parser("sync", help="recursively sync git_deps.toml")
     sync_parser.add_argument("--workspace", "-w", dest="workspace_root", help="explicit workspace; otherwise find unique ancestor state or manifest")
     sync_mode = sync_parser.add_mutually_exclusive_group()
-    sync_mode.add_argument("--flat", help="restore a generated git_deps_flat.toml snapshot")
+    sync_mode.add_argument("--flat", help="sync a git_deps_flat.toml manifest without traversing dependencies")
     sync_mode.add_argument("--ref", help="sync dependencies at a common branch or tag; overrides only the root workspace.sync_ref")
     sync_parser.add_argument("--shallow", action="store_true", help="use depth-1 clone for new checkouts")
 
@@ -1751,6 +1847,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     flat_parser = subparsers.add_parser("export-flat", help="export the resolved commit snapshot")
     flat_parser.add_argument("--workspace", "-w", dest="workspace_root", help="explicit workspace; otherwise find unique ancestor state or manifest")
     flat_parser.add_argument("-o", "--output", default="git_deps_flat.toml", help="snapshot output path")
+    flat_parser.add_argument("--verbose", action="store_true", help="include ref and commit metadata in the snapshot")
 
     switch_parser = subparsers.add_parser("switch", help="switch every checkout to one branch, tag, or commit")
     switch_parser.add_argument("ref", help="branch, tag, or commit")
@@ -1853,7 +1950,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "graph":
             return command_graph(args.workspace_root, args.format)
         if args.command == "export-flat":
-            return command_export_flat(args.workspace_root, args.output)
+            return command_export_flat(args.workspace_root, args.output, args.verbose)
         if args.command == "switch":
             return command_switch(args.workspace_root, args.ref, args.dry_run)
         if args.command == "tag":

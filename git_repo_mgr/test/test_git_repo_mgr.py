@@ -143,10 +143,11 @@ class GitRepoMgrTest(unittest.TestCase):
         flat = top / ".git_repo" / "snapshot.toml"
         code, _, err = self.invoke(["export-flat", "-o", str(flat), *workspace])
         self.assertEqual(code, 0, err)
+        locked_commits = {item["commit"] for item in mgr.load_resolved(top)["repositories"]}
         with patch.object(mgr.WorkspaceResolver, "resolve", side_effect=AssertionError("flat must not resolve Tree")):
             code, _, err = self.invoke(["sync", "--flat", str(flat), *workspace])
         self.assertEqual(code, 0, err)
-        self.assertEqual({item["ref"] for item in mgr.load_resolved(top)["repositories"]}, {"main"})
+        self.assertEqual({item["ref"] for item in mgr.load_resolved(top)["repositories"]}, locked_commits)
 
     def test_sync_ref_rejects_ordinary_dependency_even_if_ref_matches(self) -> None:
         leaf = self.create_repo("leaf", '[workspace]\nsync_ref = "main"\n')
@@ -313,6 +314,14 @@ class GitRepoMgrTest(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as output:
             mgr.command_status(str(top))
         self.assertIn("requested=v1,v2 -> v2", output.getvalue())
+        flat = top / ".git_repo" / "verbose.toml"
+        code, _, err = self.invoke(["export-flat", "-w", str(top), "-o", str(flat), "--verbose"])
+        self.assertEqual(code, 0, err)
+        exported = tomllib.loads(flat.read_text(encoding="utf-8"))["repository"]
+        common_entry = next(item for item in exported if item["ref"] == node.commit)
+        self.assertEqual(common_entry["metadata"]["original_refs"], ["v1", "v2"])
+        self.assertEqual(common_entry["metadata"]["resolved_from"], "v2")
+        self.assertTrue(common_entry["metadata"]["force_ref"])
         # Removing the top override restores the ordinary version conflict.
         (top / "git_deps.toml").write_text(self.dependency(mid) + self.dependency(common, "v2"), encoding="utf-8")
         with self.assertRaises(mgr.RepoMgrError) as error:
@@ -598,7 +607,11 @@ class GitRepoMgrTest(unittest.TestCase):
         self.assertEqual((code, stderr), (0, ""))
         snapshot = tomllib.loads(flat.read_text(encoding="utf-8"))
         self.assertEqual(len(snapshot["repository"]), 6)
-        self.assertTrue(all(len(item["commit"]) == 40 for item in snapshot["repository"]))
+        for item in snapshot["repository"]:
+            self.assertRegex(item["ref"], r"^[0-9a-f]{40}$")
+            self.assertNotIn("commit", item)
+            self.assertNotIn("checkout", item)
+            self.assertNotIn("metadata", item)
 
     def test_status_table_and_details(self) -> None:
         common = self.create_repo("common")
@@ -707,6 +720,123 @@ class GitRepoMgrTest(unittest.TestCase):
         self.assertEqual((code, stderr), (0, ""))
         self.assertTrue((top / "import" / "common_ip").is_dir())
         self.assertTrue((top / "import" / "vendor_common_ip").is_dir())
+        flat = top / ".git_repo" / "flat.toml"
+        self.assertEqual(self.invoke(["export-flat", "-w", str(top), "-o", str(flat)])[0], 0)
+        entries = tomllib.loads(flat.read_text(encoding="utf-8"))["repository"]
+        self.assertNotIn("name", entries[0])
+        self.assertEqual(entries[1]["name"], "vendor_common_ip")
+        self.assertEqual(mgr.read_flat_snapshot(flat)["repositories"][1]["checkout"], "import/vendor_common_ip")
+
+    def test_flat_branch_tag_and_legacy_snapshot_round_trip(self) -> None:
+        dma = self.create_repo("dma", "[invalid tree manifest")
+        fixed = self.create_repo("fixed")
+        first = self.git(["rev-parse", "HEAD"], dma)
+        fixed_commit = self.git(["rev-parse", "HEAD"], fixed)
+        self.git(["tag", "-a", "v1.2.0", "-m", "fixed version"], fixed)
+        top = self.work / "workspace"
+        top.mkdir()
+        workspace = ["-w", str(top)]
+        manual = self.work / "manual.toml"
+        manual.write_text(
+            '[workspace]\nschema_version = 1\ntop_name = "workspace"\n'
+            'top_repository = ""\ntop_commit = ""\ntop_is_git = false\n'
+            '[remote.soc]\n' + f'url = "{dma.parent.as_uri()}"\n'
+            '[[repository]]\nrepository = "dma"\nref = "main"\n'
+            'metadata.checkout = "../unused"\nmetadata.resolved_from = "unused"\n'
+            '[[repository]]\nrepository = "fixed"\nref = "v1.2.0"\n',
+            encoding="utf-8",
+        )
+        code, _, err = self.invoke(["sync", "--flat", str(manual), *workspace])
+        self.assertEqual(code, 0, err)
+        checkout = top / "import/dma"
+        self.assertEqual(self.git(["rev-parse", "HEAD"], checkout), first)
+        self.assertEqual(self.git(["rev-parse", "HEAD"], top / "import/fixed"), fixed_commit)
+        legacy = self.work / "legacy.toml"
+        legacy.write_text(mgr.state_to_toml(mgr.load_resolved(top)), encoding="utf-8")
+
+        self.git(["commit", "--allow-empty", "-m", "Advance DMA"], dma)
+        later = self.git(["rev-parse", "HEAD"], dma)
+        self.git(["fetch", "origin", "main"], checkout)
+        self.git(["checkout", "--detach", later], checkout)
+        flat = self.work / "exported.toml"
+        code, _, err = self.invoke(["export-flat", "-o", str(flat), *workspace])
+        self.assertEqual(code, 0, err)
+        snapshot = tomllib.loads(flat.read_text(encoding="utf-8"))
+        self.assertEqual(snapshot["remote"]["r1"]["url"], dma.parent.as_uri())
+        self.assertEqual(snapshot["repository"], [
+            {"repository": "dma", "ref": first},
+            {"repository": "fixed", "ref": fixed_commit},
+        ])
+        verbose = self.work / "verbose.toml"
+        code, _, err = self.invoke(["export-flat", "-o", str(verbose), "--verbose", *workspace])
+        self.assertEqual(code, 0, err)
+        item = tomllib.loads(verbose.read_text(encoding="utf-8"))["repository"][0]
+        self.assertEqual(item["ref"], first)
+        self.assertEqual(item["metadata"]["resolved_from"], "main")
+        self.assertEqual(item["metadata"]["checkout"], "import/dma")
+        self.assertEqual(item["metadata"]["commit_log"], "initial")
+        self.assertEqual(item["metadata"]["author"], "Git Repo Mgr Test")
+        self.assertRegex(item["metadata"]["committed_at"], r"^\d{4}-\d\d-\d\dT")
+        self.assertNotIn("test@example.com", verbose.read_text(encoding="utf-8"))
+
+        for manifest, expected in ((flat, first), (manual, later), (legacy, first), (verbose, first)):
+            with self.subTest(manifest=manifest.name):
+                code, _, err = self.invoke(["sync", "--flat", str(manifest), *workspace])
+                self.assertEqual(code, 0, err)
+                self.assertEqual(self.git(["rev-parse", "HEAD"], checkout), expected)
+
+    def test_flat_requires_qualified_ref_for_same_named_branch_and_tag(self) -> None:
+        repo = self.create_repo("dma")
+        tagged = self.git(["rev-parse", "HEAD"], repo)
+        self.git(["tag", "main"], repo)
+        self.git(["commit", "--allow-empty", "-m", "Advance branch"], repo)
+        branch = self.git(["rev-parse", "HEAD"], repo)
+        top = self.work / "workspace"
+        top.mkdir()
+        manifest = self.work / "flat.toml"
+        for ref, expected in (("main", None), ("refs/heads/main", branch), ("refs/tags/main", tagged)):
+            with self.subTest(ref=ref):
+                manifest.write_text(
+                    '[workspace]\nschema_version = 1\ntop_name = "workspace"\n'
+                    'top_repository = ""\ntop_commit = ""\ntop_is_git = false\n'
+                    f'[[repository]]\nrepository = "{repo.as_uri()}"\nref = "{ref}"\n',
+                    encoding="utf-8",
+                )
+                code, _, err = self.invoke(["sync", "--flat", str(manifest), "-w", str(top)])
+                checkout = top / "import/dma"
+                if expected is None:
+                    self.assertEqual(code, 1)
+                    self.assertIn("E_REF_KIND", err)
+                    self.assertFalse(checkout.exists())
+                else:
+                    self.assertEqual(code, 0, err)
+                    self.assertEqual(self.git(["rev-parse", "HEAD"], checkout), expected)
+
+    def test_flat_export_round_trips_multiple_url_prefixes(self) -> None:
+        urls = [
+            "https://example.com/soc/dma.git",
+            "https://example.com/soc/uart.git",
+            "git@example.com:vendor/pcie.git",
+            "git@example.com:vendor/ethernet.git",
+            "https://example.net/libs/timer.git",
+        ]
+        state = {
+            "workspace": {"schema_version": 1, "top_name": "workspace", "top_repository": "", "top_commit": ""},
+            "repositories": [
+                {"name": mgr.repository_basename(url), "repository": url, "commit": "1" * 40}
+                for url in urls
+            ],
+        }
+        flat = self.work / "flat.toml"
+        flat.write_text(mgr.flat_to_toml(self.work, state), encoding="utf-8")
+        data = tomllib.loads(flat.read_text(encoding="utf-8"))
+        self.assertEqual(len(data["remote"]), 2)
+        for item in data["repository"][:-1]:
+            self.assertIn(item["remote"], data["remote"])
+        self.assertEqual(data["repository"][-1]["repository"], urls[-1])
+        self.assertNotIn("remote", data["repository"][-1])
+        entries = mgr.read_flat_snapshot(flat)["repositories"]
+        self.assertEqual([entry["repository"] for entry in entries], urls)
 
     def test_flat_snapshot_restores_a_new_top_checkout(self) -> None:
         common = self.create_repo("common_ip")

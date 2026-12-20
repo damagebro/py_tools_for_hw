@@ -27,10 +27,10 @@ python -B /abs/path/to/git_repo_mgr/src/git_repo_mgr.py
 | `<git_repo_mgr> template`                           | 创建 `git_deps.toml`的模板                    |
 | `<git_repo_mgr> sync [--shallow]`                   | 递归同步 `git_deps.toml`                      |
 | `<git_repo_mgr> sync --ref <tag-or-branch>`         | 按同名分支或 tag 递归同步，保留独立子树版本   |
-| `<git_repo_mgr> sync --flat git_deps_flat.toml`     | 按固定 commit 快照恢复 workspace              |
+| `<git_repo_mgr> sync --flat git_deps_flat.toml`     | 按平铺清单同步，不递归解析依赖                |
 | `<git_repo_mgr> status`                             | 显示分支、提交、状态汇总及 dirty/missing 明细 |
 | `<git_repo_mgr> graph --format tree or json`        | 查看保存的依赖 tree 或机器可读图              |
-| `<git_repo_mgr> export-flat -o git_deps_flat.toml`  | 导出可复现的 flat 快照                        |
+| `<git_repo_mgr> export-flat [-o <file>] [--verbose]` | 导出锁定 commit 的 Flat 快照，可附带元数据  |
 | `<git_repo_mgr> switch <branch or tag or commit>`   | 统一切换全部 checkout                         |
 | `<git_repo_mgr> tag <name> [-m <message>] [--push]` | 在全部 checkout 创建并可选推送 annotated tag  |
 | `<git_repo_mgr> tag <name> --branch-only`           | 只给顶层 Git 仓库和通过分支引入的依赖打 tag   |
@@ -93,7 +93,7 @@ ref = "main"
 - 统一版本会覆盖同一作用域内普通依赖的 ref，并递归读取选中版本的清单。各 `[[dependency]].ref` 仍需填写，供没有统一版本时使用，也用于选择显式隔离的子树入口版本。
 - `sync_ref` 必须是非空字符串，不能以 `-` 开头；指定版本不存在时同步报错，不回退其他版本。
 - 根仓库继续使用当前清单，不自动切换自身；`subtree_ref` 入口开启独立的版本作用域。
-- `sync --flat` 忽略该配置，始终按快照 commit 恢复；`switch`、`tag`、`forall` 的批量操作规则不变。
+- `sync --flat` 忽略该配置，只使用 Flat 清单记录的版本；`switch`、`tag`、`forall` 的批量操作规则不变。
 
 ### TB 与 DUT 独立发版
 
@@ -118,7 +118,7 @@ sync_ref = "dut_r1"
 - TB workspace 的 `switch`、`tag`、`forall` 跳过受保护子树。显式把受保护仓库传给 `forall` 时会报错。DUT 团队可在独立的 DUT workspace 中操作自己的仓库。
 - `graph --format tree` 和 `status` 显示受保护的仓库及其生效 ref。
 - TB 与 DUT 共享同一仓库时，有效 ref 不同则报冲突。有效 ref 相同且任一引用来自受保护子树时，该 checkout 也跳过批量操作。
-- Flat 快照包含子树中的全部仓库及其 commit，沿用现有格式。恢复时按 commit 拉取，批量操作按 Flat 工作区的现有规则执行。`sync --ref` 与 `sync --flat` 互斥。
+- Flat 快照包含子树中的全部仓库及其锁定 commit，不保留子树隔离策略。恢复后批量操作按 Flat 工作区的规则执行。`sync --ref` 与 `sync --flat` 互斥。
 
 ## 依赖声明
 
@@ -258,7 +258,51 @@ workspace_root
     └── dma
 ```
 
-导出 `git_deps_flat.toml` 后，另一个集成者先取得 workspace_root checkout，再执行 `sync --flat`。flat 恢复不递归读取子仓库 manifest，全部仓库以 detached HEAD 固定在快照记录的 commit。
+### Flat 清单与快照
+
+Flat 只同步文件中列出的仓库，不读取子仓库的依赖清单。顶层 `[workspace]` 仍固定根仓库的 `top_commit`；同步 Git workspace 前需先取得根仓库 checkout。
+
+```toml
+[workspace]
+schema_version = 1
+top_name = "soc_top"
+top_repository = "https://example.com/soc/soc_top.git"
+top_commit = "1111111111111111111111111111111111111111"
+top_is_git = true
+
+[remote.soc]
+url = "https://example.com/soc"
+
+[[repository]]
+repository = "dma.git"
+ref        = "main"
+
+[[repository]]
+repository = "common_ip.git"
+ref        = "v1.2.0"
+```
+
+- `ref` 接受分支、tag 或完整 commit SHA。分支每次同步取远端最新提交，checkout 仍是 detached HEAD。同名分支和 tag 不猜测，改用 `refs/heads/main` 或 `refs/tags/main`。
+- 只有一个 URL 前缀时，相对仓库地址自动使用它；有多个前缀时，相对地址需填写 `remote = "soc"` 等。完整 URL 不填 `remote`。
+- 默认检出到 `import/<仓库名>/`，同名冲突时给其中一个条目填 `name`。旧格式的条目同时有 `ref` 和 `commit` 时，仍以 `commit` 为准。
+- `export-flat` 默认将上次同步记录的实际 SHA 写入每个 `ref`，并提取重复的 URL 前缀。导出的快照可以复现，即使远端分支后来移动。
+
+`export-flat --verbose` 额外输出点号键，仍由 `ref` 决定同步版本：
+
+```toml
+[[repository]]
+repository = "dma.git"
+ref        = "2222222222222222222222222222222222222222"
+
+metadata.resolved_from  = "soc_dev"
+metadata.original_refs  = ["main", "v1.2.0"]
+metadata.checkout       = "import/dma"
+metadata.commit_log     = "Fix DMA reset"
+metadata.author         = "Chen"
+metadata.committed_at   = "2026-12-16T09:30:00+08:00"
+```
+
+`original_refs` 是上次 Tree 同步时各依赖清单原本声明的 ref，去重后记录；`resolved_from` 是当时用于解析的 ref。没有版本覆盖时，两者通常就是 `["main"]` 和 `"main"`。提交标题、作者名和提交时间只从本地锁定提交读取，不含邮箱或完整历史。Flat 同步不读取这些元数据。
 
 ## `forall`
 
